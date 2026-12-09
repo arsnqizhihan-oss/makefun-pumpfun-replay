@@ -20,7 +20,11 @@ produce the same action log.
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+# -P leaves the script's own directory off sys.path, so add it (for
+# strategy.py) and vendor/ (for the shim) ourselves.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.join(_HERE, "vendor"))
 
 import makefun_bot  # noqa: E402  (after the sys.path line: -P leaves the script directory off sys.path)
 from strategy import MomentumBot  # noqa: E402
