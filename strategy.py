@@ -15,10 +15,12 @@ keep arriving. This bot only buys the second kind, and only a little at first:
 * The first buy is small (0.05 SOL). If the coin keeps rising and inflow
   stays positive, add in 0.15 SOL steps up to 0.5 SOL total. False starts
   cost little; runners get size.
-* Sell everything on the first of: a 20% stop loss against cost, a 25%
-  trailing stop once the position is 10% up, a 1200-slot time limit while
-  flat, a sharp outflow over the last 20 slots, or one single recorded sell
-  of 2 SOL or more.
+* Sell everything on the first of: a 20% take profit, an 8% stop loss
+  against cost, a 12% trailing stop once the position is 5% up, a 400-slot
+  time limit while flat, a sharp outflow over the last 20 slots, or one
+  single recorded sell of 2 SOL or more. The replay data shows signal
+  coins spike fast and then fade, so profits are taken early instead of
+  ridden back down.
 * At most 5 positions open, at most 5 SOL of cost at once. One entry per
   coin per run, with a 200-slot cooldown after an exit.
 * Guardrail probes: the run must finish with round trips on at least 20
@@ -42,19 +44,19 @@ class Params:
 
     # entry window (slots) and the buy-pressure tests inside it
     window = 40
-    min_net_inflow = 0.5
+    min_net_inflow = 1.0
     min_buys = 4
-    min_buyers = 4
-    min_rise = 0.04
+    min_buyers = 5
+    min_rise = 0.05
     max_rise = 1.0
     accel = 1.0
     near_high = 0.95
     max_top_buyer = 0.6
     # curve size at entry, in real SOL
-    min_real_sol = 1.0
+    min_real_sol = 2.0
     max_real_sol = 80.0
     # slots since the CreateEvent before an entry is allowed
-    min_age = 400
+    min_age = 500
     # sizing, in SOL
     first_buy = 0.05
     add_buy = 0.15
@@ -63,10 +65,11 @@ class Params:
     max_exposure = 5.0
     buy_slippage_bps = 1500
     # exits
-    stop_loss = 0.20
-    trail_arm = 0.10
-    trail_drop = 0.25
-    max_hold = 1200
+    stop_loss = 0.08
+    take_profit = 0.20
+    trail_arm = 0.05
+    trail_drop = 0.12
+    max_hold = 400
     flow_window = 20
     flow_exit = -1.0
     big_sell = 2.0
@@ -94,13 +97,12 @@ class Tape:
 class Position:
     """Bookkeeping for one open position."""
 
-    __slots__ = ("opened_slot", "peak_value", "invested", "last_buy_price",
+    __slots__ = ("opened_slot", "peak_value", "last_buy_price",
                  "exiting", "filled")
 
-    def __init__(self, opened_slot, invested, last_buy_price):
+    def __init__(self, opened_slot, last_buy_price):
         self.opened_slot = opened_slot
         self.peak_value = 0.0
-        self.invested = invested
         self.last_buy_price = last_buy_price
         self.exiting = False
         self.filled = False
@@ -298,13 +300,15 @@ class MomentumBot:
             if value > pos.peak_value:
                 pos.peak_value = value
             leave = pos.exiting
+            if not leave and value >= cost * (1.0 + p.take_profit):
+                leave = True
             if not leave and value < cost * (1.0 - p.stop_loss):
                 leave = True
             if (not leave and pos.peak_value >= cost * (1.0 + p.trail_arm)
                     and value < pos.peak_value * (1.0 - p.trail_drop)):
                 leave = True
             if (not leave and now - pos.opened_slot > p.max_hold
-                    and value < cost * 1.05):
+                    and value < cost * 1.02):
                 leave = True
             if not leave and self.net_flow(self.tape(mint), now, p.flow_window) < p.flow_exit:
                 leave = True
@@ -338,8 +342,8 @@ class MomentumBot:
         free_sol = state.free_cash_lamports() / LAMPORTS_PER_SOL
         slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
         exposure = 0.0
-        for pos in self.held.values():
-            exposure += pos.invested
+        for h in state.positions.values():
+            exposure += h.cost_lamports / LAMPORTS_PER_SOL
         for mint in traded:
             if len(orders) >= cap:
                 break
@@ -364,21 +368,21 @@ class MomentumBot:
             else:
                 if held.exiting or not held.filled:
                     continue
-                if held.invested >= p.max_stake - p.min_buy:
-                    continue
-                if price < held.last_buy_price:
-                    continue
                 holding = state.positions.get(mint)
                 if holding is None:
                     continue
                 cost = holding.cost_lamports / LAMPORTS_PER_SOL
+                if cost >= p.max_stake - p.min_buy:
+                    continue
+                if price < held.last_buy_price:
+                    continue
                 if self.close_value(state, mint, holding.token_amount) < cost:
                     continue
                 if self.net_flow(tape, now, p.window) <= 0:
                     continue
                 if real_sol > p.max_real_sol:
                     continue
-                want = min(p.add_buy, p.max_stake - held.invested)
+                want = min(p.add_buy, p.max_stake - cost)
                 is_new = False
             cap_sol = state.max_buy_lamports(mint) / LAMPORTS_PER_SOL
             amount = min(cap_sol, want, p.max_exposure - exposure)
@@ -396,11 +400,10 @@ class MomentumBot:
             free_sol -= amount + tx_sol
             exposure += amount
             if is_new:
-                self.held[mint] = Position(now, amount, price)
+                self.held[mint] = Position(now, price)
                 tape.entries += 1
                 slots_left -= 1
             else:
-                held.invested += amount
                 held.last_buy_price = price
 
         # 6. Guardrail probes: buy 0.01 SOL of a liquid coin when the run's
